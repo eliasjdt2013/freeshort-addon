@@ -6,7 +6,7 @@ const BASE_URL = "https://freeshort.app";
 
 const manifest = {
     id: "community.freeshort.nuvio",
-    version: "1.0.0",
+    version: "1.1.0",
     name: "FreeShort",
     description: "Tonton drama pendek FreeShort di Nuvio",
     resources: ["catalog", "meta", "stream"],
@@ -14,8 +14,19 @@ const manifest = {
     catalogs: [
         {
             type: "series",
-            id: "freeshort_home",
-            name: "FreeShort Drama"
+            id: "freeshort_all",
+            name: "FreeShort Semua Drama",
+            extra: [{ name: "search", isRequired: false }]
+        },
+        {
+            type: "series",
+            id: "freeshort_hot",
+            name: "FreeShort Hot & Popular"
+        },
+        {
+            type: "series",
+            id: "freeshort_new",
+            name: "FreeShort Terbaharu"
         }
     ],
     idPrefixes: ["fs_"]
@@ -23,40 +34,77 @@ const manifest = {
 
 const builder = new addonBuilder(manifest);
 
-// 1. Senarai Drama (Catalog)
-builder.defineCatalogHandler(async ({ type, id }) => {
-    if (type === "series" && id === "freeshort_home") {
+// Fungsi pembantu untuk mengambil semua pautan drama daripada satu atau lebih halaman
+async function scrapeDramas(urls) {
+    const metas = [];
+    const seenIds = new Set();
+
+    for (const url of urls) {
         try {
-            const { data } = await axios.get(BASE_URL, {
-                headers: { "User-Agent": "Mozilla/5.0" }
+            const { data } = await axios.get(url, {
+                headers: { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)" },
+                timeout: 10000
             });
             const $ = cheerio.load(data);
-            const metas = [];
 
             $("a").each((_, el) => {
                 const href = $(el).attr("href");
-                const img = $(el).find("img").attr("src");
-                const title = $(el).find("img").attr("alt") || $(el).text().trim();
+                const imgEl = $(el).find("img");
+                const img = imgEl.attr("src") || imgEl.attr("data-src");
+                let title = imgEl.attr("alt") || $(el).find("h3, h4, p, span").first().text().trim() || $(el).text().trim();
 
-                if (href && img && title && href.startsWith("/") && href.length > 2) {
+                // Tapis hanya pautan drama (elak pautan menu seperti /genres, /about, dll.)
+                const ignoredPaths = ["/", "/hot", "/new", "/genres", "/actors", "/about", "/pricing", "/terms", "/privacy", "/dmca", "/contact"];
+                if (
+                    href &&
+                    img &&
+                    title &&
+                    href.startsWith("/") &&
+                    !ignoredPaths.includes(href.toLowerCase()) &&
+                    !href.startsWith("/genres/")
+                ) {
+                    title = title.replace(/\d+\s*EP/gi, "").replace(/^\d+\s+/, "").trim();
                     const cleanId = "fs_" + Buffer.from(href).toString("base64url");
-                    if (!metas.some(m => m.id === cleanId)) {
+
+                    if (title.length > 1 && !seenIds.has(cleanId)) {
+                        seenIds.add(cleanId);
                         metas.push({
                             id: cleanId,
                             type: "series",
-                            name: title.replace(/\d+\s*EP/gi, "").trim(),
+                            name: title,
                             poster: img.startsWith("http") ? img : `${BASE_URL}${img}`
                         });
                     }
                 }
             });
-
-            return { metas: metas.slice(0, 40) };
         } catch (e) {
-            return { metas: [] };
+            console.error(`Gagal muat ${url}:`, e.message);
         }
     }
-    return { metas: [] };
+    return metas;
+}
+
+// 1. Senarai Drama (Catalog) + Carian (Search)
+builder.defineCatalogHandler(async ({ type, id, extra }) => {
+    if (type !== "series") return { metas: [] };
+
+    let targetUrls = [`${BASE_URL}/`, `${BASE_URL}/hot`, `${BASE_URL}/new`];
+
+    if (id === "freeshort_hot") {
+        targetUrls = [`${BASE_URL}/hot`, `${BASE_URL}/`];
+    } else if (id === "freeshort_new") {
+        targetUrls = [`${BASE_URL}/new`, `${BASE_URL}/`];
+    }
+
+    let metas = await scrapeDramas(targetUrls);
+
+    // Sokongan carian tajuk drama dalam Nuvio
+    if (extra && extra.search) {
+        const keyword = extra.search.toLowerCase();
+        metas = metas.filter(m => m.name.toLowerCase().includes(keyword));
+    }
+
+    return { metas };
 });
 
 // 2. Senarai Episod (Meta)
@@ -70,9 +118,12 @@ builder.defineMetaHandler(async ({ id }) => {
         const title = $("h1").first().text().trim() || "Drama FreeShort";
         const poster = $("img").first().attr("src") || "";
 
-        // Jana 50 episod asas (boleh dilaraskan mengikut laman)
+        // Cuba kesan jumlah episod sebenar daripada teks halaman (contoh: "69 EP")
+        const epMatch = data.match(/(\d+)\s*EP/i);
+        const totalEps = epMatch ? Math.min(parseInt(epMatch[1], 10), 120) : 60;
+
         const videos = [];
-        for (let i = 1; i <= 50; i++) {
+        for (let i = 1; i <= totalEps; i++) {
             videos.push({
                 id: `${id}:${i}`,
                 title: `Episod ${i}`,
@@ -104,7 +155,6 @@ builder.defineStreamHandler(async ({ id }) => {
             headers: { "User-Agent": "Mozilla/5.0" }
         });
 
-        // Cari pautan .m3u8 atau .mp4 dalam kod sumber halaman
         const m3u8Match = data.match(/https?:\/\/[^"'\s]+\.m3u8[^"'\s]*/);
         const mp4Match = data.match(/https?:\/\/[^"'\s]+\.mp4[^"'\s]*/);
         const streamUrl = m3u8Match ? m3u8Match[0] : (mp4Match ? mp4Match[0] : null);
